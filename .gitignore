@@ -19,3 +19,4 @@ hermes/secretos/
 auth.json
 __pycache__/
 node_modules/
+pipeline/pruebas/pylib/
