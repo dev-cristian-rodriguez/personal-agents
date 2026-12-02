@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# jerry-pool-task "<description>" <prompt-file>
+#
+# Runs one task for Jerry's assistants on the company's Claude pool (claude-tarea), not on Hermes' own model:
+# claude-tarea reserves an account with quota, runs Claude Code headless with it, and releases it.
+#   - Tools: ONLY the read-only GitHub MCP server (the same one Faro uses). No shell, no file writes, no web.
+#   - Runs in an empty temporary folder.
+#   - --no-esperar: if the pool has no quota right now, the task is skipped (exit 0, nothing printed) instead of queueing.
+#   - Prints the answer on stdout; prints nothing if the answer is exactly [SILENT].
+# Env: POOL_MODEL (default "sonnet").
+set -uo pipefail
+
+[ $# -eq 2 ] || { echo "usage: jerry-pool-task \"<description>\" <prompt-file>" >&2; exit 2; }
+DESC="$1"; PROMPT_FILE="$2"
+MODEL="${POOL_MODEL:-sonnet}"
+command -v claude-tarea >/dev/null || { echo "⚠️ claude-tarea not installed on this machine" ; exit 1; }
+[ -x "$HOME/.local/bin/github-mcp-readonly" ] || { echo "⚠️ github-mcp-readonly missing: install Faro first"; exit 1; }
+
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/mcp.json" <<EOF
+{"mcpServers": {"github": {"command": "$HOME/.local/bin/github-mcp-readonly", "args": []}}}
+EOF
+cd "$WORK"
+
+OUT="$(claude-tarea "$DESC" --proveedor claude --no-esperar -- \
+  -p "$(cat "$PROMPT_FILE")" \
+  --model "$MODEL" \
+  --mcp-config "$WORK/mcp.json" --strict-mcp-config \
+  --allowedTools mcp__github \
+  --disallowedTools Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task \
+  --output-format text 2>"$WORK/err")"
+RC=$?
+
+if [ $RC -eq 75 ]; then
+  echo "jerry-pool-task: no quota in the pool right now; skipped ($DESC)" >&2
+  exit 0
+fi
+if [ $RC -ne 0 ]; then
+  echo "⚠️ $DESC: the pool task failed (code $RC). $(tail -c 300 "$WORK/err" | tr '\n' ' ')"
+  exit 1
+fi
+TRIMMED="$(printf '%s' "$OUT" | tr -d '[:space:]')"
+if [ -z "$TRIMMED" ] || [ "$TRIMMED" = "[SILENT]" ]; then
+  exit 0
+fi
+printf '%s\n' "$OUT"

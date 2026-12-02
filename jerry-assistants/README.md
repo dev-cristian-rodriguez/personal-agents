@@ -51,6 +51,16 @@ hermes cron resume jerry-supervisor-daily    # turn it on
 When Telegram works (`hermes gateway setup`), run `./install-assistant.sh all` again without `DELIVER=local`. Jobs are
 recreated paused with Telegram delivery.
 
+## Using the company's Claude pool (claude-tarea)
+
+By default the scheduled jobs think with Hermes' own model. To charge them to the company pool instead, install with
+`ENGINE=pool`. See **`pool/README.md`**, which covers the prerequisites (Juan's OK, Claude Code and claude-tarea in token
+mode) and how it works.
+
+```bash
+ENGINE=pool DELIVER=local ./install-assistant.sh all
+```
+
 ## Testing
 
 After installing (and after any change to a skill or `SOUL.md`), go through **`TESTING.md`**. It's a checklist per
