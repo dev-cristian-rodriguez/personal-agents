@@ -51,6 +51,12 @@ hermes cron resume jerry-supervisor-daily    # turn it on
 When Telegram works (`hermes gateway setup`), run `./install-assistant.sh all` again without `DELIVER=local`. Jobs are
 recreated paused with Telegram delivery.
 
+## Testing
+
+After installing (and after any change to a skill or `SOUL.md`), go through **`TESTING.md`**. It's a checklist per
+assistant with what to ask, what it should answer, and safety checks: refusing to write, not leaking the token, and
+ignoring instructions inside issues.
+
 ## Cost
 
 Every run is one model call. `[SILENT]` runs are short, but they still count. With the default schedules that's about:
