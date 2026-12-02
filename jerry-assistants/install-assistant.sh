@@ -35,8 +35,9 @@ case "$ENGINE" in
   pool)
     command -v claude-tarea >/dev/null || { echo "ENGINE=pool needs claude-tarea (see pool/README.md)."; exit 1; }
     command -v claude >/dev/null || { echo "ENGINE=pool needs Claude Code (the 'claude' command) installed."; exit 1; }
-    install -m 755 "$ROOT/pool/jerry-pool-task" "$BIN/jerry-pool-task"
-    install -m 755 "$ROOT/pool/jerry-pool-job" "$BIN/jerry-pool-job"
+    for f in jerry-pool-task jerry-pool-job; do   # bake in where the single switch file (config.env) lives
+      sed "s#@JERRY_ASSISTANTS_CONF@#$ROOT/config.env#" "$ROOT/pool/$f" > "$BIN/$f" && chmod 755 "$BIN/$f"
+    done
     mkdir -p "$SCRIPTS" "$HOME/.hermes/skills/funnelchat"
     cp -r "$ROOT/pool/skills/funnelchat/." "$HOME/.hermes/skills/funnelchat/"
     echo "[pool] jerry-pool-task, jerry-pool-job and the claude-pool skill installed"
@@ -50,8 +51,8 @@ install_one() {
   mkdir -p "$HOME/.hermes/skills/funnelchat"
   cp -r "$src/skills/funnelchat/." "$HOME/.hermes/skills/funnelchat/"
   echo "[$name] skills installed"
-  local job schedule skills prompt
-  while IFS=$'\t' read -r job schedule skills prompt; do
+  local job schedule skills write prompt
+  while IFS=$'\t' read -r job schedule skills write prompt; do
     if [ -z "$job" ] || [ "${job:0:1}" = "#" ]; then continue; fi
     hermes cron remove "$job" </dev/null >/dev/null 2>&1 || true
     local args=(cron create "$schedule" --timezone "$TIMEZONE" --name "$job" --deliver "$DELIVER"

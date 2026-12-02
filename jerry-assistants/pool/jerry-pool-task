@@ -16,9 +16,28 @@ MODEL="${POOL_MODEL:-sonnet}"
 command -v claude-tarea >/dev/null || { echo "⚠️ claude-tarea not installed on this machine" ; exit 1; }
 [ -x "$HOME/.local/bin/github-mcp-readonly" ] || { echo "⚠️ github-mcp-readonly missing: install Faro first"; exit 1; }
 
+# The single switch: jerry-assistants/config.env (path set at install time; falls back to the repo copy)
+CONF="@JERRY_ASSISTANTS_CONF@"
+case "$CONF" in @*) CONF="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.env" ;; esac
+if ! grep -qiE '^[[:space:]]*GITHUB_WRITE[[:space:]]*=[[:space:]]*"?true"?[[:space:]]*$' "$CONF" 2>/dev/null; then
+  POOL_WRITE_TOOLS=""   # writing disabled: read-only run, whatever the job asked for
+fi
+
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+ALLOWED="mcp__github"
+WRITER_JSON=""
+# POOL_WRITE_TOOLS (e.g. "add_issue_comment,issue_write"): also start the writer server and allow ONLY those tools of it.
+if [ -n "${POOL_WRITE_TOOLS:-}" ]; then
+  if [ -x "$HOME/.local/bin/github-mcp-writer" ] && [ -s "$HOME/.hermes/secrets/github-writer" ]; then
+    WRITER_JSON=", \"github_write\": {\"command\": \"$HOME/.local/bin/github-mcp-writer\", \"args\": []}"
+    IFS=, read -ra WT <<< "$POOL_WRITE_TOOLS"
+    for t in "${WT[@]}"; do ALLOWED="$ALLOWED,mcp__github_write__$t"; done
+  else
+    echo "jerry-pool-task: no writer token; running read-only ($DESC)" >&2
+  fi
+fi
 cat > "$WORK/mcp.json" <<EOF
-{"mcpServers": {"github": {"command": "$HOME/.local/bin/github-mcp-readonly", "args": []}}}
+{"mcpServers": {"github": {"command": "$HOME/.local/bin/github-mcp-readonly", "args": []}$WRITER_JSON}}
 EOF
 cd "$WORK"
 
@@ -26,7 +45,7 @@ OUT="$(claude-tarea "$DESC" --proveedor claude --no-esperar -- \
   -p "$(cat "$PROMPT_FILE")" \
   --model "$MODEL" \
   --mcp-config "$WORK/mcp.json" --strict-mcp-config \
-  --allowedTools mcp__github \
+  --allowedTools "$ALLOWED" \
   --disallowedTools Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task \
   --output-format text 2>"$WORK/err")"
 RC=$?

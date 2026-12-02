@@ -10,8 +10,14 @@ Jerry's code; they connect to it through what it already shares: GitHub and the 
 | `reviewer/` | PR reviewer | Independent second look at each of Jerry's PRs: tests, risky areas, scope, CI. | Scheduled |
 | `preparer/` | Request preparer | Flags incomplete issues with the exact questions to ask; helps people write complete reports. | Scheduled + chat |
 
-All four are **read-only in phase 1**: they read GitHub and report on the channel. Writing to GitHub (comments, the
-`necesita-datos` label) is phase 2 and needs Juan's OK.
+They always read GitHub with a read-only token.
+
+**Single switch for writing: `config.env` → `GITHUB_WRITE=true|false`** (default `false`). Change it, then run
+`hermes gateway restart`; nothing else to edit or reinstall. With `true` and a **writer token**, the reviewer comments on Jerry's
+PRs and opens proposal issues, the preparer asks for missing data and adds or removes `necesita-datos`, and Faro does
+either when someone asks in the chat. **None of them can merge, approve, push or deploy.** Three things block it: the
+token's permissions, a writer server that only exposes two tools, and the rules in the skills. See
+`team-assistant/README.md` → "Los tokens de GitHub".
 
 ## How they fit together
 

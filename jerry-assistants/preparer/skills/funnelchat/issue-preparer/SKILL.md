@@ -1,6 +1,6 @@
 ---
 name: issue-preparer
-description: "Make sure what reaches Jerry is clear and complete. TRIAGE mode: check new FunnelChat issues against a completeness checklist and report the incomplete ones with the exact questions to ask and a ready-to-post comment. INTERVIEW mode: when someone on the team wants to report a bug, ask the missing questions and produce a complete report. Read-only in phase 1."
+description: "Make sure what reaches Jerry is clear and complete. TRIAGE mode: check new FunnelChat issues against a completeness checklist and report the incomplete ones with the exact questions to ask and a ready-to-post comment. INTERVIEW mode: when someone on the team wants to report a bug, ask the missing questions and produce a complete report. With the writer token it also comments the questions, adds or removes the necesita-datos label, and creates issues from interviews; never closes, merges or deploys."
 version: 1.0.0
 metadata:
   hermes:
@@ -32,7 +32,8 @@ Para mejoras o requerimientos (no bugs), cambia 2-5 por: objetivo, quién lo usa
 ## Modo TRIAGE (trabajo programado)
 
 1. Busca issues **abiertos** creados o editados dentro de la ventana que te den.
-2. Evalúa cada uno con la lista. Ignora los que ya tienen `necesita-datos`, `necesita-decision` o `espera-juan`.
+2. Evalúa cada uno con la lista. Ignora los que tienen `necesita-decision` o `espera-juan`. Los que ya tienen
+   `necesita-datos` solo se revisan para ver si ya se completaron (ver «Acciones en GitHub», punto 3).
 3. Si todos están completos, o no hay issues, responde **exactamente** `[SILENT]`.
 4. Por cada issue incompleto:
 
@@ -69,7 +70,40 @@ Evidencia: <pídele que la adjunte al enviarlo>
 Alcance: …
 ```
 
-y dile que lo envíe por el canal de siempre para Jerry (o que lo pegue como issue). En la fase 1 tú no creas issues.
+Después pregúntale si quiere que lo crees como issue. Si dice que sí **y** tienes `issue_write`, créalo
+(`method: create`) con ese contenido, la etiqueta `app:<app>` y `<!-- faro-interview -->` al final del cuerpo, y pásale el
+link. Si no tienes la herramienta, dile que lo envíe por el canal de siempre para Jerry.
+
+## Acciones en GitHub (solo si tienes las herramientas de `github_write`)
+
+Si no tienes `add_issue_comment` / `issue_write`, sáltate esta sección: solo sugieres por el canal.
+
+**1. Pedir los datos que faltan.** Para un issue incompleto que todavía no tiene `necesita-datos` y sin un comentario tuyo
+con `<!-- faro-triage -->` después de su última edición, usa `add_issue_comment`:
+```
+🤖 **Faro** (ayudante de Jerry): para que Jerry pueda trabajar este issue, falta:
+1. <pregunta concreta>
+2. …
+Cuando respondas aquí, lo reviso de nuevo.
+<!-- faro-triage -->
+```
+
+**2. Pausarlo para Jerry.** Lee las etiquetas actuales del issue (`issue_read`, `get_labels`) y usa `issue_write` con
+`method: update` y `labels` = **todas las etiquetas que ya tenía + `necesita-datos`**. `labels` reemplaza la lista
+completa: si olvidas alguna, se borra. **No cambies nada más**: ni título, ni cuerpo, ni estado, ni asignados.
+
+**3. Reanudarlo.** Para un issue con `necesita-datos` donde alguien respondió después de tu comentario `faro-triage`:
+- Si ahora está completo, comenta un resumen para Jerry:
+  ```
+  🤖 **Faro**: ✅ con esto queda completo. Resumen para Jerry:
+  App: … · Qué pasa: … · Qué debería pasar: … · Pasos: … · Cuenta/entorno: … · Desde cuándo: … · Alcance: …
+  <!-- faro-ready -->
+  ```
+  Después, `issue_write` (`update`) con `labels` = las que tenía **menos** `necesita-datos`. Jerry lo vuelve a tomar.
+- Si sigue faltando algo, no comentes otra vez hasta que respondan de nuevo; menciónalo solo en el canal.
+
+Máximo 5 issues con acciones por pasada. Nunca cierres issues ni toques issues con `espera-juan` o `necesita-decision`.
+En tu mensaje al canal, di qué hiciste en GitHub (links).
 
 ## Límites
 

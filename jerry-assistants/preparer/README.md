@@ -19,9 +19,13 @@ Poner esa etiqueta pausa un issue incompleto sin tocar a Jerry; al quitarla, Jer
 etiqueta solo frena el camino del backlog de Jerry: los pedidos que llegan por WhatsApp (encargos-auto) y por Sentry
 siguen su propio camino.
 
-**Fase 1 (esta):** solo sugiere. La etiqueta y el comentario los pone una persona.
-**Fase 2 (con el OK de Juan):** que el preparador ponga la etiqueta y comente solo. Para eso hace falta un token con
-permiso de escritura en Issues, que también permite cerrar o editar issues; por eso sería un perfil de Hermes aparte y
-con la lista de herramientas restringida.
+**Sin token de escritura:** solo sugiere por el canal; la etiqueta y el comentario los pone una persona.
+**Con escritura activada** (`GITHUB_WRITE=true` en `../config.env` + token `set-token.sh writer`):
+- comenta en el issue las preguntas que faltan, firmado `🤖 Faro`, y le pone `necesita-datos` para pausarlo para Jerry;
+- cuando alguien responde y el issue queda completo, comenta un resumen para Jerry y le quita `necesita-datos`;
+- en el chat (modo entrevista), crea el issue si la persona lo pide.
+
+Nunca cierra issues ni cambia el título, el cuerpo o los asignados. Al cambiar etiquetas manda la lista completa, porque
+`issue_write` reemplaza todas. La escritura en los trabajos programados solo está activa con `ENGINE=pool`.
 
 Instalación: ver `../README.md`.

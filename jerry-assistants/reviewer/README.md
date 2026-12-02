@@ -13,9 +13,17 @@ Lo que hace está en `skills/funnelchat/jerry-pr-review/SKILL.md`.
 **Por qué:** cuando a Jerry se le acaban los créditos de otros modelos, el mismo tipo de modelo escribe, revisa y aprueba
 su propio PR; y sus pruebas más fuertes no corren en el camino que más usa.
 
-**Fase 1 (esta):** solo informa por el canal. No comenta en GitHub, no aprueba y no bloquea.
-**Fase 2 (con el OK de Juan):** dejar la revisión como comentario en el PR. Para eso hace falta un token con permiso
-de escritura en Pull requests. Ojo: las correcciones de Jerry leen el PR, así que el comentario influiría en su trabajo.
+**Sin token de escritura:** solo informa por el canal.
+**Con escritura activada** (`GITHUB_WRITE=true` en `../config.env` + token `set-token.sh writer`), cuando la severidad es 🟡 o 🔴:
+- comenta el PR, firmado `🤖 Faro`, una sola vez por commit;
+- si ve una mejora fuera del alcance, crea un issue `[propuesta] …` con `necesita-decision`, para que Jerry no lo tome
+  hasta que una persona decida (máximo 2 por pasada).
+
+Nunca aprueba, bloquea, mergea ni despliega: el token, el servidor y la skill lo impiden. Ojo: las correcciones de
+Jerry leen el PR, así que estos comentarios influyen en su trabajo. Esa es la idea, y Juan debe estar de acuerdo.
+
+La escritura solo está activa con `ENGINE=pool`: la columna «write tools» de `cron.tsv` habilita esas dos herramientas
+solo para este trabajo. Con `ENGINE=hermes`, el trabajo usa las herramientas que tenga Hermes.
 
 **Límite conocido:** Jerry suele mergear en minutos, así que muchas revisiones llegan después del merge. Sirven como
 alerta para que un humano mire, no como freno.

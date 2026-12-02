@@ -1,3 +1,3 @@
-# name	schedule (cron, America/Bogota)	skills	prompt
-jerry-supervisor-alerts	*/30 7-22 * * *	funnelchat-map,jerry-supervisor	Usa la skill jerry-supervisor en modo ALERTA para los últimos 35 minutos. Si no hay nada que necesite atención, responde exactamente [SILENT].
-jerry-supervisor-daily	30 7 * * *	funnelchat-map,jerry-supervisor	Usa la skill jerry-supervisor en modo RESUMEN DIARIO para las últimas 24 horas.
+# name	schedule (cron, America/Bogota)	skills	write tools (pool engine; - = read-only)	prompt
+jerry-supervisor-alerts	*/30 7-22 * * *	funnelchat-map,jerry-supervisor	-	Usa la skill jerry-supervisor en modo ALERTA para los últimos 35 minutos. Si no hay nada que necesite atención, responde exactamente [SILENT].
+jerry-supervisor-daily	30 7 * * *	funnelchat-map,jerry-supervisor	-	Usa la skill jerry-supervisor en modo RESUMEN DIARIO para las últimas 24 horas.
