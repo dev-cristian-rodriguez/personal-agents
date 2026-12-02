@@ -1,0 +1,2 @@
+# name	schedule (cron, America/Bogota)	skills	prompt
+jerry-issue-triage	5 7-22 * * *	funnelchat-map,issue-preparer	Usa la skill issue-preparer en modo TRIAGE para los issues abiertos creados o editados en los últimos 65 minutos. Si no hay issues incompletos, responde exactamente [SILENT].

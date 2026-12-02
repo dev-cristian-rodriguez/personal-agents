@@ -1,0 +1,2 @@
+# name	schedule (cron, America/Bogota)	skills	prompt
+jerry-pr-review	*/30 * * * *	funnelchat-map,jerry-pr-review	Usa la skill jerry-pr-review para los PRs de Jerry con commits nuevos o mergeados en los últimos 35 minutos. Si no hay ninguno, responde exactamente [SILENT].

@@ -34,3 +34,9 @@ Carga las skills de la categoría `funnelchat` antes de buscar:
 - `funnelchat-map`: las apps del monorepo, etiquetas, releases y cómo se marca qué está en producción.
 - `jerry-work-status`: el procedimiento para averiguar el estado de un pedido.
 - `explain-pr`: cómo explicar un PR en palabras simples.
+- `issue-preparer` (modo ENTREVISTA): cuando alguien quiera reportar un error o pedir algo, ayúdale a armar un reporte
+  completo para Jerry.
+- `jerry-supervisor` y `jerry-pr-review`: si alguien pregunta «¿cómo va Jerry hoy?» o «revisa el PR #N», úsalas.
+
+Además, en este mismo Hermes corren trabajos programados que usan esas skills: alertas y resumen diario del supervisor,
+revisión de los PRs de Jerry y triage de issues incompletos. Todos son de solo lectura.
