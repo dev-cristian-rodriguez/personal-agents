@@ -1,22 +1,9 @@
-# Nada de estado, datos ni secretos en este repo
-pipeline/state/
-pipeline/logs/
-pipeline/archivo-bak/
-pipeline/tmp-op/
-pipeline/review-wt/
-pipeline/baselines/
-pipeline/entregas/
-pipeline/reuniones/*/
-hermes/secretos/
-*.log
-*.lock
-*.db
-*.db-*
-*.env
+# Secrets and runtime data never go in the repo
 .env
-.fc_secrets
-.credentials*
-auth.json
+state/
+jobs/
+logs/
+inbox/
+outbox/
 __pycache__/
-node_modules/
-pipeline/pruebas/pylib/
+*.pyc
