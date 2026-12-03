@@ -77,7 +77,7 @@ account that reported it. Jerry strips emails and phones from the issue, so the 
 The follow covers the account owner and its agent sub-users. It starts when the issue is closed (or when it was asked
 for, if later), ignores problems the account already had at the start (a number disconnected for months), and ends
 after `FOLLOW_DAYS` with a comment on the issue. Impersonation (`IMPERSONATE=true`): one `POST /impersonate/{owner}`
-with the admin token in `~/.hermes/secrets/fc-admin-token` per review (2-3 per account), then only the GET paths in
+with the admin token in `~/.hermes/secrets/fc-admin-token` (install.sh asks for it; replace it with `fc-follow set-token`) per review (2-3 per account), then only the GET paths in
 `IMPERSONATE_GETS`; emails, phones and tokens are removed before anything reaches the AI. The impersonation is audited
 by accounts (`impersonation_tokens`, `audit_events`) and the 3 h token is never stored.
 

@@ -7,6 +7,7 @@ days to check that the fix really worked for them, and raises the alarm (and com
                                                          (FOLLOW_DAYS). Without --issue it starts now.
   fc-follow list                                         Accounts being followed.
   fc-follow remove <user_id>                             Stop following one.
+  fc-follow set-token                                    Save (or replace) the admin token used for impersonation.
   fc-follow watch    [--dry-run]                         Cron, every 10 min, no AI: reads `/vigilar <user_id> [Nd]`
                                                          comments on the monorepo's issues, starts follows whose issue
                                                          closed, runs follow/checks/*.sql for each account and prints
@@ -348,7 +349,7 @@ def as_account(c, owner):
     if not on(c, "IMPERSONATE"):
         return {"_nota": "impersonación apagada (IMPERSONATE=false)"}
     if not tok_file.exists():
-        return {"_nota": "falta ~/.hermes/secrets/fc-admin-token"}
+        return {"_nota": "falta el token de admin: guárdalo con `fc-follow set-token`"}
     bases = {"accounts": c.get("ACCOUNTS_API_URL", "https://accounts-api.funnelchat.app/api").rstrip("/"),
              "conversations": c.get("CONVERSATIONS_API_URL",
                                     "https://conversations-api.funnelchat.app/api/v1").rstrip("/")}
@@ -362,7 +363,8 @@ def as_account(c, owner):
     try:
         token = call("POST", f"{bases['accounts']}/impersonate/{int(owner)}", tok_file.read_text().strip())["token"]
     except urllib.error.HTTPError as e:
-        return {"_nota": f"impersonate falló: HTTP {e.code}"}
+        hint = " — token de admin vencido o inválido: guarda uno nuevo con `fc-follow set-token`" if e.code in (401, 403) else ""
+        return {"_nota": f"impersonate falló: HTTP {e.code}{hint}"}
     except Exception as e:  # noqa: BLE001
         return {"_nota": f"impersonate falló: {e}"}
     res = {}
@@ -468,7 +470,8 @@ def review(dry, force):
         out.append(f"{icon} *Vigilante — revisión{' final' if final else ''}* cuenta {f['owner']}" +
                    (f" (#{f['issue']})" if f.get("issue") else "") + ": "
                    f"*{d.get('estado')}* (confianza {d.get('confianza')})\n{d.get('resumen', '')}\n" +
-                   "\n".join(f"   · {e}" for e in (d.get("evidencia") or [])[:6]))
+                   "\n".join(f"   · {e}" for e in (d.get("evidencia") or [])[:6]) +
+                   (f"\n   ⚠️ Sin vista como el cliente: {api['_nota']}" if on(c, "IMPERSONATE") and "_nota" in api else ""))
         if (d.get("estado") == "sigue_fallando" and d.get("confianza") in ("alta", "media")
                 and not f["relapse_commented"]):
             note = comment(c, f, f"⚠️ El arreglo no parece haber resuelto el problema en la cuenta afectada "
@@ -503,6 +506,20 @@ def main():
         return watch(dry)
     if cmd == "review":
         return review(dry, "--force" in sys.argv)
+    if cmd == "set-token":
+        import getpass
+        tok = getpass.getpass("Token del usuario admin (no se ve; Enter vacío = cancelar): ").strip()
+        if not tok:
+            print("Nada guardado.")
+            return 1
+        SECRETS.mkdir(parents=True, exist_ok=True)
+        path = SECRETS / "fc-admin-token"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(tok)
+        os.chmod(path, 0o600)
+        print(f"Guardado en {path} (solo tu usuario lo puede leer).")
+        return 0
     if cmd == "list":
         follows = load("follows.json", {})
         follows.pop("_meta", None)

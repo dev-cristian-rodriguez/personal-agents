@@ -36,6 +36,21 @@ if [ ! -s "$SECRETS/funnelchat-db.env" ]; then
 fi
 chmod 600 "$SECRETS/funnelchat-db.env"
 
+# Vigilante de cuentas: admin token for impersonation (asked once; replace it any time with `fc-follow set-token`).
+if [ ! -s "$SECRETS/fc-admin-token" ] && [ -t 0 ]; then
+  echo
+  echo "Vigilante de cuentas: token de un usuario ADMIN de FunnelChat, para revisar la cuenta afectada como el cliente."
+  echo "Pégalo y pulsa Enter (no se ve en pantalla). Enter vacío = después, con: fc-follow set-token"
+  read -rs T || T=""; echo
+  if [ -n "$T" ]; then
+    (umask 077; printf '%s' "$T" > "$SECRETS/fc-admin-token")
+    echo "[secret] token de admin guardado en $SECRETS/fc-admin-token (chmod 600)"
+  else
+    echo "[secret] sin token de admin: el Vigilante funciona igual, pero sin la vista como el cliente"
+  fi
+  unset T
+fi
+
 cp "$ROOT/db/fc-tunnel.service" "$HOME/.config/systemd/user/fc-tunnel.service"
 systemctl --user daemon-reload
 systemctl --user enable --now fc-tunnel.service
