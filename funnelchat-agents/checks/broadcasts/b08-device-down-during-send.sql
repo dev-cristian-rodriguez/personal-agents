@@ -4,10 +4,10 @@
 -- kind: cliente
 -- key: broadcast_id
 -- renotify_hours: 3
--- show: broadcast_id,device_id,errors_15m,sample
+-- show: broadcast_id,user_id,device_id,errors_15m,sample
 -- The page job does not check devices.connected (ProcessContactBroadcastJob.php:747-757): a disconnected QR number
 -- gets one request per contact and each one fails as SEND_ERROR, with no halt.
-SELECT d.broadcast_id, MAX(d.device_id) AS device_id, COUNT(*) AS errors_15m,
+SELECT d.broadcast_id, MAX(b.user_id) AS user_id, MAX(d.device_id) AS device_id, COUNT(*) AS errors_15m,
        LEFT(MAX(d.error_message), 80) AS sample
 FROM broadcast_deliveries d
 JOIN broadcasts b ON b.id = d.broadcast_id

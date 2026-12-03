@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""fc-agents: the two AI agents that act on what fc-watch (the watcher) finds.
+
+  fc-agents triage            Diagnosticador. Takes new `bug` / `sistema` findings, reads the monorepo and production
+                              (read-only) on the company Claude pool, and posts a diagnosis with the cause (file:line),
+                              impact and proposed fix. With GITHUB_WRITE=true it also opens a GitHub issue assigned to
+                              ASSIGNEE, with the proposed patch.
+  fc-agents notify            Mensajero. Takes new `cliente` findings, groups them per account and drafts the message
+                              for that customer's Nova chat. Drafts are NEVER sent on their own: the team gets the text
+                              and approves it.
+  fc-agents pending           Lists the drafts waiting for approval.
+  fc-agents approve <id>      Sends that draft to the customer's Nova chat (needs NOTIFY_CUSTOMERS=true).
+  fc-agents discard <id>      Drops a draft.
+
+triage and notify print the message for the team (Hermes delivers it) and print nothing when there is nothing new.
+Options: --dry-run (don't remember anything, don't write to GitHub), --max N (findings per run).
+"""
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = Path(os.environ.get("FC_AGENTS_ROOT", "@FC_AGENTS_ROOT@"))   # the repo folder, set by install.sh
+if str(ROOT).startswith("@"):
+    ROOT = Path(__file__).resolve().parent.parent
+CONF = Path(os.environ.get("FC_AGENTS_CONF", ROOT / "config.env"))
+STATE = Path(os.environ.get("FC_STATE_DIR", HOME / ".local/state/funnelchat-agents"))
+SECRETS = HOME / ".hermes/secrets"
+CODE = Path(os.environ.get("FC_CODE_DIR", HOME / ".cache/funnelchat-agents/funnelchat"))
+BIN = Path(os.environ.get("FC_BIN", HOME / ".local/bin"))
+FINDINGS_MAX_AGE = 48 * 3600
+
+
+# ---------------------------------------------------------------- plumbing
+def conf():
+    c = {}
+    if CONF.exists():
+        for line in CONF.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                c[k.strip()] = v.strip().strip('"')
+    return c
+
+
+def on(c, key):
+    return c.get(key, "").lower() == "true"
+
+
+def load(name, default):
+    try:
+        return json.loads((STATE / name).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save(name, data):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / (name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+    tmp.replace(STATE / name)
+
+
+def findings(kinds):
+    """Recent findings of these kinds, oldest first."""
+    out, now = [], time.time()
+    try:
+        lines = (STATE / "findings.jsonl").read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            f = json.loads(line)
+        except ValueError:
+            continue
+        if f.get("kind") in kinds and now - f.get("at", 0) < FINDINGS_MAX_AGE:
+            f.setdefault("key", f["check"] + ":" + json.dumps(f["row"], sort_keys=True))
+            out.append(f)
+    return out
+
+
+def rule_sql(check):
+    for p in (ROOT / "checks").glob(f"*/{check}.sql"):
+        return p.read_text()
+    return "(regla no encontrada)"
+
+
+def parse_json(text):
+    """Last JSON object in the model's answer."""
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    raw = m.group(1) if m else text[text.find("{"): text.rfind("}") + 1]
+    return json.loads(raw)
+
+
+def pool(desc, prompt, workdir):
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        f.write(prompt)
+        path = f.name
+    try:
+        p = subprocess.run([str(BIN / "fc-pool-task"), desc, path, str(workdir)],
+                           capture_output=True, text=True, timeout=1500)
+    finally:
+        os.unlink(path)
+    if p.returncode == 75:
+        return None                                    # no quota: try again next run
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[-300:] or "pool task failed")
+    return p.stdout
+
+
+def now_bogota():
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(time.time() - 5 * 3600)) + " (Colombia)"
+
+
+# ---------------------------------------------------------------- code copy
+def refresh_code(c):
+    """Shallow read-only clone of the monorepo, updated on every run (read token, never pushed)."""
+    if os.environ.get("FC_NO_FETCH") == "1" and (CODE / ".git").exists():   # tests / offline
+        return subprocess.run(["git", "-C", str(CODE), "rev-parse", "--short", "HEAD"], capture_output=True,
+                              text=True).stdout.strip()
+    repo = c.get("FC_REPO", "Funnelchat20/funnelchat")
+    tok = (SECRETS / "github-readonly").read_text().strip()
+    auth = base64.b64encode(f"x-access-token:{tok}".encode()).decode()
+    git = ["git", "-c", f"http.extraHeader=Authorization: Basic {auth}"]
+    url = f"https://github.com/{repo}.git"
+    if not (CODE / ".git").exists():
+        CODE.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(git + ["clone", "-q", "--depth", "1", url, str(CODE)], check=True, capture_output=True)
+    else:
+        subprocess.run(git + ["-C", str(CODE), "fetch", "-q", "--depth", "1", "origin", "main"], check=True,
+                       capture_output=True)
+        subprocess.run(["git", "-C", str(CODE), "reset", "-q", "--hard", "FETCH_HEAD"], check=True, capture_output=True)
+    return subprocess.run(["git", "-C", str(CODE), "rev-parse", "--short", "HEAD"], capture_output=True,
+                          text=True).stdout.strip()
+
+
+# ---------------------------------------------------------------- GitHub (writer token, issues only)
+def github_issue(c, title, body):
+    tok_file = SECRETS / "github-writer"
+    if not tok_file.exists():
+        return None, "no hay token de escritura (~/.hermes/secrets/github-writer)"
+    repo = c.get("FC_REPO", "Funnelchat20/funnelchat")
+    payload = {"title": title, "body": body}
+    labels = [x.strip() for x in c.get("ISSUE_LABELS", "").split(",") if x.strip()]
+    if labels:
+        payload["labels"] = labels
+    if c.get("ASSIGNEE"):
+        payload["assignees"] = [c["ASSIGNEE"]]
+    for attempt in (payload, {k: v for k, v in payload.items() if k not in ("assignees", "labels")}):
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/issues", data=json.dumps(attempt).encode(), method="POST",
+            headers={"Authorization": f"Bearer {tok_file.read_text().strip()}",
+                     "Accept": "application/vnd.github+json", "User-Agent": "fc-agents"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)["html_url"], None
+        except urllib.error.HTTPError as e:
+            err = f"GitHub {e.code}: {e.read()[:200].decode(errors='replace')}"
+            if e.code != 422:                         # 422 = bad assignee/label: retry once without them
+                return None, err
+    return None, err
+
+
+# ---------------------------------------------------------------- Diagnosticador
+def triage(dry, max_n):
+    c = conf()
+    done = load("triaged.json", {})
+    ttl = 7 * 86400
+    groups, seen_now = {}, set()               # one diagnosis per rule, with all its new rows (same root cause)
+    for f in findings({"bug", "sistema"}):
+        k = f["key"]
+        if k in seen_now or time.time() - done.get(k, 0) < ttl:
+            continue
+        seen_now.add(k)
+        groups.setdefault(f["check"], []).append(f)
+    if not groups:
+        return 0
+    skill = (ROOT / "skills/diagnosticador.md").read_text()
+    sha = refresh_code(c)
+    out = []
+    for fs in list(groups.values())[:max_n]:
+        f = fs[0]
+        rows = [x["row"] for x in fs[:15]]
+        prompt = (f"{skill}\n\n## Hallazgo\nRegla: `{f['check']}` — {f['title']}\n"
+                  f"{len(fs)} caso(s) nuevo(s); filas que devolvió la regla (hasta 15):\n"
+                  f"```json\n{json.dumps(rows, ensure_ascii=False, indent=1)}\n```\n"
+                  f"SQL de la regla:\n```sql\n{rule_sql(f['check'])}\n```\n"
+                  f"Código: monorepo en `main` @ {sha}. Hora: {now_bogota()}.\n")
+        try:
+            answer = pool(f"fc-agents diagnostico {f['check']}", prompt, CODE)
+        except Exception as e:  # noqa: BLE001
+            out.append(f"⚠️ Diagnosticador: {f['check']} falló ({e})")
+            continue
+        if answer is None:
+            break                                      # pool without quota: leave the rest for the next run
+        try:
+            d = parse_json(answer)
+        except ValueError:
+            out.append(f"⚠️ Diagnosticador: respuesta ilegible para {f['check']}:\n{answer[:800]}")
+            continue
+        for x in fs:
+            done[x["key"]] = time.time()
+        lines = [f"🩺 *Diagnóstico* — {f['title']} ({len(fs)} caso(s))",
+                 f"Veredicto: *{d.get('veredicto')}* (confianza {d.get('confianza')})",
+                 d.get("resumen", ""), f"Impacto: {d.get('impacto', '')}", f"Causa: {d.get('causa', '')}",
+                 f"Arreglo: {d.get('arreglo', '')}"]
+        if d.get("regla"):
+            lines.append(f"Ajuste a la regla: {d['regla']}")
+        if (on(c, "GITHUB_WRITE") and not dry and d.get("veredicto") in ("bug", "infraestructura")
+                and d.get("confianza") in ("alta", "media")):
+            body = "\n\n".join([
+                f"> Opened by the FunnelChat diagnostic agent from production monitoring (rule `{f['check']}`). "
+                "Please verify before acting.",
+                f"**Summary**\n{d.get('resumen', '')}", f"**Impact (production)**\n{d.get('impacto', '')}",
+                f"**Cause**\n{d.get('causa', '')}", f"**Proposed fix**\n{d.get('arreglo', '')}",
+                f"**Patch (draft)**\n```diff\n{d['parche']}\n```" if d.get("parche") else "",
+                f"<!-- fc-agent check={f['check']} -->"])
+            url, err = github_issue(c, d.get("titulo") or f"fix: {f['title']}", body)
+            lines.append(f"Issue: {url}" if url else f"(no se pudo abrir el issue: {err})")
+        out.append("\n".join(x for x in lines if x))
+    if not dry:
+        save("triaged.json", {k: v for k, v in done.items() if time.time() - v < ttl})
+    if out:
+        print("\n\n".join(out))
+    return 0
+
+
+# ---------------------------------------------------------------- Mensajero
+def owners(user_ids):
+    """Account owner of each user (agent sub-users point to their owner)."""
+    ids = ",".join(str(int(u)) for u in user_ids)
+    p = subprocess.run([str(BIN / "fc-sql"), "--db", "users",
+                        f"SELECT id, COALESCE(NULLIF(owner_id, 0), id) AS owner FROM users WHERE id IN ({ids})"],
+                       capture_output=True, text=True, timeout=60)
+    res = {}
+    for line in p.stdout.splitlines()[1:]:
+        a, b = line.split("\t")
+        res[a] = b
+    return res
+
+
+def notify(dry, max_n):
+    c = conf()
+    done = load("notified.json", {})
+    drafts = load("drafts.json", {})
+    ttl = 24 * 3600
+    per_user = {}
+    for f in findings({"cliente"}):
+        uid = str(f["row"].get("user_id", "")).strip()
+        if not uid.isdigit():
+            continue
+        k = f"{uid}:{f['check']}"
+        if time.time() - done.get(k, 0) < ttl:
+            continue
+        per_user.setdefault(uid, {})[f["key"]] = f
+    if not per_user:
+        return 0
+    own = owners(per_user.keys())
+    skill = (ROOT / "skills/mensajero.md").read_text()
+    workdir = STATE / "empty"
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = []
+    for uid, fs in list(per_user.items())[:max_n]:
+        fs = list(fs.values())
+        prompt = (f"{skill}\n\n## Cuenta\nuser_id {uid} (dueño de la cuenta: {own.get(uid, uid)})\n\n## Hallazgos\n" +
+                  "\n".join(f"- {f['title']} (regla {f['check']}): {json.dumps(f['row'], ensure_ascii=False)}"
+                            for f in fs) + f"\n\nHora: {now_bogota()}.\n")
+        try:
+            answer = pool(f"fc-agents mensaje user {uid}", prompt, workdir)
+        except Exception as e:  # noqa: BLE001
+            out.append(f"⚠️ Mensajero: cuenta {uid} falló ({e})")
+            continue
+        if answer is None:
+            break
+        for f in fs:
+            done[f"{uid}:{f['check']}"] = time.time()
+        try:
+            d = parse_json(answer)
+        except ValueError:
+            out.append(f"⚠️ Mensajero: respuesta ilegible para la cuenta {uid}")
+            continue
+        if not d.get("enviar"):
+            out.append(f"✉️ Cuenta {uid}: no vale la pena escribirle — {d.get('motivo_si_no', '')}")
+            continue
+        did = f"m{int(time.time())}{uid[-3:]}"
+        drafts[did] = {"user_id": int(own.get(uid, uid)), "creator_id": int(uid), "texto": d["texto"].strip(),
+                       "resumen": d.get("resumen_equipo", ""), "checks": [f["check"] for f in fs],
+                       "created": int(time.time()), "status": "pendiente"}
+        out.append(f"✉️ *Borrador para el cliente* (cuenta {own.get(uid, uid)}) — `{did}`\n"
+                   f"{d.get('resumen_equipo', '')}\n\n« {d['texto'].strip()} »\n\n"
+                   f"Aprobar: `fc-agents approve {did}` · Descartar: `fc-agents discard {did}`")
+    if not dry:
+        save("notified.json", {k: v for k, v in done.items() if time.time() - v < ttl})
+        save("drafts.json", drafts)
+    if out:
+        print("\n\n".join(out))
+    return 0
+
+
+def pending():
+    drafts = load("drafts.json", {})
+    rows = [(k, v) for k, v in drafts.items() if v["status"] == "pendiente"]
+    if not rows:
+        print("No hay borradores pendientes.")
+    for k, v in rows:
+        print(f"{k}  cuenta {v['user_id']}  {time.strftime('%m-%d %H:%M', time.localtime(v['created']))}\n"
+              f"  {v['resumen']}\n  « {v['texto']} »\n")
+    return 0
+
+
+def decide(did, send):
+    c = conf()
+    drafts = load("drafts.json", {})
+    d = drafts.get(did)
+    if not d or d["status"] != "pendiente":
+        print(f"No hay un borrador pendiente con id {did}.")
+        return 1
+    if not send:
+        d["status"] = "descartado"
+        save("drafts.json", drafts)
+        print(f"Borrador {did} descartado.")
+        return 0
+    if not on(c, "NOTIFY_CUSTOMERS"):
+        print("NOTIFY_CUSTOMERS=false en config.env: no se envía nada a clientes.")
+        return 1
+    url, key_file = c.get("NOVA_API_URL", "").rstrip("/"), SECRETS / "nova-admin-key"
+    if not url or not key_file.exists():
+        print("Falta NOVA_API_URL en config.env o la llave en ~/.hermes/secrets/nova-admin-key.")
+        return 1
+    body = {"user_id": d["user_id"], "texto": d["texto"], "autor": c.get("NOTIFY_AUTHOR", "Equipo FunnelChat"),
+            "novedad": True, "caso": "ninguno"}
+    req = urllib.request.Request(f"{url}/api/admin/mensajes", data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {key_file.read_text().strip()}",
+                                          "Content-Type": "application/json", "User-Agent": "fc-agents"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            resp = json.load(r)
+    except urllib.error.HTTPError as e:
+        print(f"Nova respondió {e.code}: {e.read()[:300].decode(errors='replace')}")
+        return 1
+    d.update(status="enviado", sent=int(time.time()), nova=resp)
+    save("drafts.json", drafts)
+    print(f"✅ Enviado al chat de Nova de la cuenta {d['user_id']}.")
+    return 0
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    dry = "--dry-run" in sys.argv
+    max_n = int(next((sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--max" and i + 1 < len(sys.argv)), 2))
+    if max_n and "--max" in sys.argv:
+        args = [a for a in args if a != str(max_n)]
+    cmd = args[0] if args else ""
+    if cmd == "triage":
+        return triage(dry, max_n)
+    if cmd == "notify":
+        return notify(dry, max_n if "--max" in sys.argv else 3)
+    if cmd == "pending":
+        return pending()
+    if cmd in ("approve", "discard") and len(args) == 2:
+        return decide(args[1], cmd == "approve")
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

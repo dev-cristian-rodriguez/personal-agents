@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# fc-pool-task "<description>" <prompt-file> <workdir>
+#
+# Runs one AI task for the FunnelChat agents on the company's Claude pool (claude-tarea), never on Hermes' model.
+# Tools are fixed and small:
+#   Read, Grep, Glob   inside <workdir> (a read-only clone of the monorepo); secrets and home config are denied
+#   Bash(fc-sql:*)     read-only production queries; columns with customer data are refused (FC_SQL_DENY_COLUMNS)
+# No file writes, no web, no GitHub tools: the scripts that call this act on the answer themselves.
+# --no-esperar: when the pool has no quota the task is skipped (exit 75, nothing printed) instead of queueing.
+# Env: POOL_MODEL (default sonnet).
+set -uo pipefail
+
+[ $# -eq 3 ] || { echo "usage: fc-pool-task \"<description>\" <prompt-file> <workdir>" >&2; exit 2; }
+DESC="$1"; PROMPT_FILE="$2"; WORKDIR="$3"
+command -v claude-tarea >/dev/null || { echo "fc-pool-task: claude-tarea is not installed" >&2; exit 1; }
+[ -d "$WORKDIR" ] || { echo "fc-pool-task: no workdir $WORKDIR" >&2; exit 1; }
+
+export PATH="$HOME/.local/bin:$PATH"
+# fc-sql refuses any query naming these columns (customer names, phones, emails, message text, tokens).
+export FC_SQL_DENY_COLUMNS="${FC_SQL_DENY_COLUMNS:-contact_name,contact_phone,phone,email,password,token,text,body,payload,curl_command,response,request_body,response_body}"
+
+ERR="$(mktemp)"; trap 'rm -f "$ERR"' EXIT
+cd "$WORKDIR" || exit 1
+OUT="$(claude-tarea "$DESC" --proveedor claude --no-esperar -- \
+  -p "$(cat "$PROMPT_FILE")" \
+  --model "${POOL_MODEL:-sonnet}" \
+  --strict-mcp-config \
+  --allowedTools "Read,Grep,Glob,Bash(fc-sql:*)" \
+  --disallowedTools "Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Read(~/.hermes/**),Read(~/.ssh/**),Read(~/.config/**),Read(~/.claude/**),Read(/etc/**),Read(~/.local/state/**)" \
+  --output-format text 2>"$ERR")"
+RC=$?
+if [ $RC -eq 75 ]; then
+  echo "fc-pool-task: no quota in the pool right now; skipped ($DESC)" >&2
+  exit 75
+fi
+if [ $RC -ne 0 ]; then
+  echo "fc-pool-task: failed (code $RC): $(tail -c 300 "$ERR" | tr '\n' ' ')" >&2
+  exit 1
+fi
+printf '%s\n' "$OUT"

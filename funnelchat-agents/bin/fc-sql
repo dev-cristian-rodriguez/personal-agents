@@ -33,6 +33,16 @@ if [[ "$UP" =~ (INTO[[:space:]]+(OUTFILE|DUMPFILE)|FOR[[:space:]]+UPDATE|LOCK[[:
   echo "fc-sql: write/lock keywords are not allowed" >&2; exit 3
 fi
 
+# Optional: refuse queries that name columns with customer data (set by fc-pool-task for AI runs).
+if [ -n "${FC_SQL_DENY_COLUMNS:-}" ]; then
+  IFS=, read -ra DENY <<< "${FC_SQL_DENY_COLUMNS^^}"
+  for c in "${DENY[@]}"; do
+    if [[ "$UP" =~ (^|[^A-Z0-9_])${c}([^A-Z0-9_]|$) ]] || [[ "$UP" =~ (^|[^A-Z0-9_])\*([^A-Z0-9_]|$) && ! "$UP" =~ COUNT\(\*\) ]]; then
+      echo "fc-sql: column ${c,,} or SELECT * is not allowed here (customer data)" >&2; exit 3
+    fi
+  done
+fi
+
 MYSQL_PWD="${!PASS}" exec mysql --host=127.0.0.1 --port="${!PORT}" --protocol=TCP --user="${!USER_}" \
   --database="${!NAME}" --default-character-set=utf8mb4 --connect-timeout=10 $FMT \
   -e "SET SESSION TRANSACTION READ ONLY; SET SESSION max_execution_time=$TIMEOUT_MS; $CLEAN;"

@@ -32,7 +32,10 @@ from pathlib import Path
 
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("FC_STATE_DIR", HOME / ".local/state/funnelchat-agents"))
-CONF = Path(os.environ.get("FC_AGENTS_CONF", HOME / "personal-agents/funnelchat-agents/config.env"))
+ROOT = Path(os.environ.get("FC_AGENTS_ROOT", "@FC_AGENTS_ROOT@"))   # the repo folder, set by install.sh
+if str(ROOT).startswith("@"):
+    ROOT = Path(__file__).resolve().parent.parent
+CONF = Path(os.environ.get("FC_AGENTS_CONF", ROOT / "config.env"))
 FC_SQL = os.environ.get("FC_SQL", str(HOME / ".local/bin/fc-sql"))
 MAX_ROWS = 8
 SEV_ICON = {"alta": "🔴", "media": "🟡", "baja": "⚪"}
@@ -125,7 +128,7 @@ def main():
             if show_all or last is None or (renotify and now - last >= renotify):
                 fresh.append(r)
                 seen[k] = now
-                new_findings.append({"check": cid, "title": meta["title"], "kind": meta["kind"],
+                new_findings.append({"check": cid, "key": k, "title": meta["title"], "kind": meta["kind"],
                                      "severity": meta["severity"], "row": r, "at": int(now)})
         if fresh:
             cols = [c.strip() for c in meta.get("show", "").split(",") if c.strip()] or list(fresh[0].keys())
