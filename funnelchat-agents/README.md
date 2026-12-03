@@ -6,13 +6,14 @@ the affected customer.
 
 They replace `../jerry-assistants-archived/` (PR reviewers for Jerry: archived test assistants, not used anymore).
 
-## The three agents
+## The agents
 
 | Agent | Command | Uses AI? | What it does | Output |
 | --- | --- | --- | --- | --- |
 | **Vigía** (watcher) | `fc-watch checks/<area>` | No (plain SQL) | Every 10 min runs the rules below and reports only what is NEW | Team channel |
 | **Diagnosticador** | `fc-agents triage` | Yes, company pool | For `bug` / `sistema` findings: one diagnosis per rule. Reads the monorepo (read-only clone) and production (read-only) and finds the cause (`file:line`), the impact and the fix + test | Team channel; with `GITHUB_WRITE=true` also a GitHub issue assigned to `ASSIGNEE` with the draft patch |
 | **Mensajero** | `fc-agents notify` | Yes, company pool | For `cliente` findings: one draft per account owner, in plain words, with what to do | Team channel. **Nothing reaches the customer** until someone runs `fc-agents approve <id>` with `NOTIFY_CUSTOMERS=true` |
+| **Vigilante de cuentas** | `fc-follow watch` / `fc-follow review` | Review only (company pool, once a day per account) | After a customer's reported error is fixed, watches THAT account for `FOLLOW_DAYS` (2) days: `follow/checks/*.sql` every 10 min (number disconnected, broadcasts failed/stuck/auto-paused/high error, automations stuck or erroring), and a daily AI review that compares the account before/after the fix, also through the account's own API (admin impersonation, GET only) | Team channel; on the issue (`GITHUB_WRITE=true`): "👀 vigilando", "⚠️ el arreglo no funcionó" (AI verdict only) and the final "✅ verificado" / "⚠️ no quedó resuelto" |
 
 ```
               VPS (user cristian)                                        FunnelChat AWS
@@ -63,6 +64,22 @@ dedup key and how often to repeat it (see `bin/fc-watch`). To add a rule, add a 
 
 Thresholds were calibrated against production on 2026-12-03 (read-only); recheck them with
 `fc-watch <dir> --dry-run --all` before resuming the jobs. Staging shares the production DB: fill `STAGING_USERS` in `config.env` or its rows look stuck.
+
+## Vigilante de cuentas (account follow-up after a fix)
+
+Jerry closes reports from the WhatsApp group with an issue and a "✅ ya está en producción", but nobody checks the
+account that reported it. Jerry strips emails and phones from the issue, so the account is given by a person:
+
+- On the issue (team members only): a comment `/vigilar 4929` (user_id; `/vigilar 4929 5d` for 5 days). Never an email
+  on GitHub.
+- On the VPS: `fc-follow add <user_id|email> --issue 2050` (`--dias N`), `fc-follow list`, `fc-follow remove <user_id>`.
+
+The follow covers the account owner and its agent sub-users. It starts when the issue is closed (or when it was asked
+for, if later), ignores problems the account already had at the start (a number disconnected for months), and ends
+after `FOLLOW_DAYS` with a comment on the issue. Impersonation (`IMPERSONATE=true`): one `POST /impersonate/{owner}`
+with the admin token in `~/.hermes/secrets/fc-admin-token` per review (2-3 per account), then only the GET paths in
+`IMPERSONATE_GETS`; emails, phones and tokens are removed before anything reaches the AI. The impersonation is audited
+by accounts (`impersonation_tokens`, `audit_events`) and the 3 h token is never stored.
 
 ## Install (VPS, as cristian)
 
