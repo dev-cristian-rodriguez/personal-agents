@@ -10,7 +10,8 @@ think, and every action has an off switch.
 | `task-agent/` | **Atlas** | Runs tasks you schedule in plain language (morning briefing, price checks, weekly research) and sends you the result. |
 | `reminder-agent/` | **Remi** | Reminders and to-dos you create by texting it ("recuérdame pagar la luz el 5 a las 9"). |
 | `agent-kit/` | — | Shared pieces every agent uses: switches, state, inbox/outbox, Telegram, model calls, jobs. |
-| `jerry-assistants/` | Faro + 3 | Hermes assistants that help Jerry from the outside: team Q&A (Faro), supervisor, PR reviewer, request preparer. Read-only. |
+| `funnelchat-agents/` | Monitors | Hermes agents that watch FunnelChat in production (broadcasts, automations) from a read-only DB, alert the team and prepare fixes. |
+| `jerry-assistants-archived/` | Faro + 3 | **Archived test assistants** (reviewer/supervisor/preparer of Jerry's PRs). Not used anymore; kept for reference. |
 | `my-jerry/` | Jerry | Reference copy of Jerry (snapshot of 30-nov-2026, no secrets or data). Kept as is, for study. |
 
 ## Same structure as Jerry

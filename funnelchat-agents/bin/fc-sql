@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# fc-sql --db contacts|flows|users [--table] "SELECT ..."      (or the query on stdin / --file f.sql)
+# Read-only query through fc-tunnel. Refuses anything that is not a single read statement, runs it inside a
+# READ ONLY session with a time limit. Default output: TSV with a header row (easy to parse); --table for humans.
+# The real lock is the MySQL grant (read-only user); this is the second one.
+set -euo pipefail
+ENV_FILE="${FC_DB_ENV:-$HOME/.hermes/secrets/funnelchat-db.env}"
+TIMEOUT_MS="${FC_SQL_TIMEOUT_MS:-20000}"
+usage() { echo "usage: fc-sql --db contacts|flows|users [--table] [--file f.sql | \"SELECT ...\"]" >&2; exit 2; }
+[ "${1:-}" = "--db" ] || usage
+DB="${2:-}"; shift 2
+FMT=--batch
+[ "${1:-}" = "--table" ] && { FMT=--table; shift; }
+if [ "${1:-}" = "--file" ]; then Q="$(cat "${2:?}")"
+elif [ -n "${1:-}" ]; then Q="$1"
+elif [ ! -t 0 ]; then Q="$(cat)"
+else usage; fi
+
+[ -r "$ENV_FILE" ] || { echo "fc-sql: $ENV_FILE not found" >&2; exit 1; }
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+case "$DB" in contacts|flows|users) ;; *) usage ;; esac
+P="${DB^^}"
+NAME="${P}_DB_NAME"; USER_="${P}_DB_USER"; PASS="${P}_DB_PASSWORD"; PORT="${P}_LOCAL_PORT"
+for v in "$NAME" "$USER_" "$PASS" "$PORT"; do [ -n "${!v:-}" ] || { echo "fc-sql: $v missing" >&2; exit 1; }; done
+
+# Guard: strip comments, one statement, must start with a read keyword, no write/lock constructs.
+CLEAN="$(printf '%s' "$Q" | sed -E 's#/\*.*\*/##g; s/(--|#).*$//' | tr '\n' ' ' | sed -E 's/^[[:space:]]+//; s/[[:space:]]*;?[[:space:]]*$//')"
+UP="${CLEAN^^}"
+case "$UP" in *";"*) echo "fc-sql: only one statement" >&2; exit 3 ;; esac
+[[ "$UP" =~ ^(SELECT|WITH|SHOW|EXPLAIN|DESCRIBE|DESC)[[:space:]] ]] || { echo "fc-sql: only reads (SELECT/WITH/SHOW/EXPLAIN/DESCRIBE)" >&2; exit 3; }
+if [[ "$UP" =~ (INTO[[:space:]]+(OUTFILE|DUMPFILE)|FOR[[:space:]]+UPDATE|LOCK[[:space:]]+IN|(^|[^A-Z_])(INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP|CREATE|TRUNCATE|GRANT|RENAME|CALL|LOAD|HANDLER|SET)[[:space:]]) ]]; then
+  echo "fc-sql: write/lock keywords are not allowed" >&2; exit 3
+fi
+
+# Optional: refuse queries that name columns with customer data (set by fc-pool-task for AI runs).
+if [ -n "${FC_SQL_DENY_COLUMNS:-}" ]; then
+  IFS=, read -ra DENY <<< "${FC_SQL_DENY_COLUMNS^^}"
+  for c in "${DENY[@]}"; do
+    if [[ "$UP" =~ (^|[^A-Z0-9_])${c}([^A-Z0-9_]|$) ]] || [[ "$UP" =~ (^|[^A-Z0-9_])\*([^A-Z0-9_]|$) && ! "$UP" =~ COUNT\(\*\) ]]; then
+      echo "fc-sql: column ${c,,} or SELECT * is not allowed here (customer data)" >&2; exit 3
+    fi
+  done
+fi
+
+MYSQL_PWD="${!PASS}" exec mysql --host=127.0.0.1 --port="${!PORT}" --protocol=TCP --user="${!USER_}" \
+  --database="${!NAME}" --default-character-set=utf8mb4 --connect-timeout=10 $FMT \
+  -e "SET SESSION TRANSACTION READ ONLY; SET SESSION max_execution_time=$TIMEOUT_MS; $CLEAN;"

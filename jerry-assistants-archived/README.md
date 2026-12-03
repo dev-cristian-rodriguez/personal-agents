@@ -1,3 +1,7 @@
+> **ARCHIVED (2026-12-02).** These were test assistants focused on Jerry's PRs. They are not used anymore and
+> will not be reinstalled. The current agents live in `../funnelchat-agents/` (production monitoring).
+> The paths below (`~/personal-agents/jerry-assistants/...`) no longer exist; the folder was renamed.
+
 # Jerry assistants
 
 Hermes agents that help **Jerry** (FunnelChat's autonomous development agent) from the outside. They don't change
