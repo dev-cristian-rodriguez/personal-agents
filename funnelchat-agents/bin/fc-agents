@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -148,6 +149,20 @@ def github_issue(c, title, body):
     if not tok_file.exists():
         return None, "no hay token de escritura (~/.hermes/secrets/github-writer)"
     repo = c.get("FC_REPO", "Funnelchat20/funnelchat")
+    marker = re.search(r"<!-- fc-agent check=[^ ]+ -->", body)
+    if marker:                                        # same rule already has an open issue: don't open another one
+        q = urllib.parse.urlencode({"state": "open", "per_page": 100})
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/issues?{q}",
+            headers={"Authorization": f"Bearer {tok_file.read_text().strip()}",
+                     "Accept": "application/vnd.github+json", "User-Agent": "fc-agents"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                for it in json.load(r):
+                    if marker.group(0) in (it.get("body") or ""):
+                        return it["html_url"] + " (ya estaba abierto, no se duplicó)", None
+        except urllib.error.HTTPError as e:
+            return None, f"GitHub {e.code} al buscar issues abiertos: {e.read()[:200].decode(errors='replace')}"
     payload = {"title": title, "body": body}
     labels = [x.strip() for x in c.get("ISSUE_LABELS", "").split(",") if x.strip()]
     if labels:

@@ -76,7 +76,7 @@ Thresholds were calibrated against production on 2026-12-03 (read-only); recheck
 7. Agents (need `claude-tarea` and Claude Code on the VPS, already there): `fc-agents triage --dry-run` and
    `fc-agents notify --dry-run`; then `hermes cron resume fc-agents-triage` / `fc-agents-notify`.
 8. Optional, after the team's OK:
-   - GitHub issues: `GITHUB_WRITE=true` and `ASSIGNEE=<github login>` in `config.env` (writer token already set up).
+   - GitHub issues: `GITHUB_WRITE=true` and `ASSIGNEE=<github login>` in `config.env` (on, assigned to `cristian-funnelchat`). One open issue per rule: while it is open the agent does not open another one.
    - Customer messages: a dedicated Nova admin access key (its SHA-256 added to Nova's `ADMIN_ACCESS_KEYS`, a code
      change in `apps/nova`) in `~/.hermes/secrets/nova-admin-key`, `NOVA_API_URL`, and `NOTIFY_CUSTOMERS=true`.
      Then `fc-agents pending` → `fc-agents approve <id>` (or `discard`).
