@@ -52,7 +52,7 @@ dedup key and how often to repeat it (see `bin/fc-watch`). To add a rule, add a 
 | | f06 failed queue jobs of the flow/broadcast engine | bug |
 | | f07 no automation started in 30 min | sistema |
 
-Thresholds are first guesses: calibrate them with `fc-watch <dir> --dry-run --all` against production before resuming
+Thresholds were calibrated against production on 2026-12-03 (read-only); recheck them with `fc-watch <dir> --dry-run --all` against production before resuming
 the jobs. Staging shares the production DB: fill `STAGING_USERS` in `config.env` or its rows look stuck.
 
 ## Install (VPS, as cristian)

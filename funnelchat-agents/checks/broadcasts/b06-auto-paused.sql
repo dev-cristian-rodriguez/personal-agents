@@ -11,6 +11,7 @@ SELECT b.id, b.user_id,
        JSON_UNQUOTE(JSON_EXTRACT(b.smart_send_state, '$.paused_at')) AS paused_at
 FROM broadcasts b
 WHERE b.status = 9
+  AND JSON_UNQUOTE(JSON_EXTRACT(b.smart_send_state, '$.paused_at')) > DATE_FORMAT(NOW() - INTERVAL 7 DAY, '%Y-%m-%dT%H:%i:%s')
   AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(b.smart_send_state, '$.pause_reason')), 'manual') <> 'manual'
   {not_staging:b.user_id}
 LIMIT 50
