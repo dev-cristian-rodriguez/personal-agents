@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""fc-follow: Vigilante de cuentas. After a customer's reported error is fixed, it watches THAT account for a few
+days to check that the fix really worked for them, and raises the alarm (and comments on the issue) if it comes back.
+
+  fc-follow add <user_id|email> [--issue N] [--dias D]   Start following an account. With --issue it waits until the
+                                                         issue is closed (the fix merged) and then watches D days
+                                                         (FOLLOW_DAYS). Without --issue it starts now.
+  fc-follow list                                         Accounts being followed.
+  fc-follow remove <user_id>                             Stop following one.
+  fc-follow set-token                                    Save (or replace) the admin token used for impersonation.
+  fc-follow watch    [--dry-run]                         Cron, every 10 min, no AI: reads `/vigilar <user_id> [Nd]`
+                                                         comments on the monorepo's issues, starts follows whose issue
+                                                         closed, runs follow/checks/*.sql for each account and prints
+                                                         what is NEW. Closes follows whose time is up.
+  fc-follow review   [--dry-run] [--force]               Cron, hourly: once a day per account (and at the end) the
+                                                         company Claude pool compares the account before/after the fix
+                                                         (DB + the account's own API seen through admin impersonation,
+                                                         GET only) and says whether the reported problem is still there.
+
+Customer data: alerts and GitHub comments carry ids only. Emails are accepted on the command line only (never read
+from GitHub comments) and are turned into a user_id at once.
+"""
+import calendar
+import csv
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = Path(os.environ.get("FC_AGENTS_ROOT", "@FC_AGENTS_ROOT@"))   # the repo folder, set by install.sh
+if str(ROOT).startswith("@"):
+    ROOT = Path(__file__).resolve().parent.parent
+CONF = Path(os.environ.get("FC_AGENTS_CONF", ROOT / "config.env"))
+STATE = Path(os.environ.get("FC_STATE_DIR", HOME / ".local/state/funnelchat-agents"))
+SECRETS = Path(os.environ.get("FC_SECRETS_DIR", HOME / ".hermes/secrets"))
+CODE = Path(os.environ.get("FC_CODE_DIR", HOME / ".cache/funnelchat-agents/funnelchat"))
+BIN = Path(os.environ.get("FC_BIN", HOME / ".local/bin"))
+CHECKS = ROOT / "follow/checks"
+GITHUB_API = os.environ.get("FC_GITHUB_API", "https://api.github.com")
+TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}          # who can start a follow from a GitHub comment
+VIGILAR = re.compile(r"^\s*/vigilar\s+(\d+)(?:\s+(\d+)\s*d\w*)?\s*$", re.M | re.I)
+PII_KEYS = re.compile(r"(email|phone|number|celular|whatsapp|contact_name|first_name|last_name|full_name|password|"
+                      r"token|secret|api_key|avatar|photo|picture|document|address|^ip$|ip_address|user_agent)", re.I)
+DEFAULT_GETS = ("accounts:devices/connection-health,conversations:devices/send-failures,conversations:devices/activity,"
+                "conversations:broadcasts?per_page=10,conversations:flows?per_page=20")
+FMT = "%Y-%m-%d %H:%M:%S"
+
+
+# ---------------------------------------------------------------- plumbing
+def conf():
+    c = {}
+    if CONF.exists():
+        for line in CONF.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                c[k.strip()] = v.strip().strip('"')
+    return c
+
+
+def on(c, key):
+    return c.get(key, "").lower() == "true"
+
+
+def load(name, default):
+    try:
+        return json.loads((STATE / name).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save(name, data):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / (name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+    tmp.replace(STATE / name)
+
+
+def utc(ts):
+    return time.strftime(FMT, time.gmtime(ts))
+
+
+def bogota(ts):
+    return time.strftime("%m-%d %H:%M", time.gmtime(ts - 5 * 3600))
+
+
+def sql(db, q):
+    p = subprocess.run([str(BIN / "fc-sql"), "--db", db, q], capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout).strip()[-300:])
+    rows = list(csv.reader(io.StringIO(p.stdout), delimiter="\t", quoting=csv.QUOTE_NONE))
+    return [dict(zip(rows[0], r)) for r in rows[1:]] if rows else []
+
+
+def parse_check(path):
+    meta, body = {}, []
+    for line in path.read_text().splitlines():
+        m = re.match(r"^--\s*(\w+):\s*(.*)$", line)
+        if m and not body:
+            meta[m.group(1)] = m.group(2).strip()
+        elif not line.startswith("--"):
+            body.append(line)
+    meta.setdefault("title", path.stem)
+    meta.setdefault("db", "contacts")
+    meta.setdefault("key", "id")
+    return meta, "\n".join(body).strip()
+
+
+def run_checks(uids, since, until):
+    """{check: {"title", "state", "rows": [...]} | {"error"}} for these users and this time window."""
+    out = {}
+    for path in sorted(CHECKS.glob("*.sql")):
+        meta, q = parse_check(path)
+        q = q.replace("{uids}", ",".join(str(int(u)) for u in uids))
+        q = q.replace("{since}", f"'{utc(since)}'").replace("{until}", f"'{utc(until)}'")
+        try:
+            rows = sql(meta["db"], q)
+        except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
+            out[path.stem] = {"title": meta["title"], "error": str(e)}
+            continue
+        keys = [k.strip() for k in meta["key"].split(",")]
+        for r in rows:
+            r["_key"] = f"{path.stem}:" + "|".join(r.get(k, "") for k in keys)
+        out[path.stem] = {"title": meta["title"], "state": meta.get("state") == "true", "rows": rows}
+    return out
+
+
+def account(ref):
+    """(owner_id, [owner + its agent sub-users]) for a user_id or an email."""
+    if ref.isdigit():
+        where = f"id = {int(ref)}"
+    elif re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", ref):
+        where = f"email = '{ref}'"
+    else:
+        raise ValueError("pasa un user_id o un correo")
+    rows = sql("users", f"SELECT COALESCE(NULLIF(owner_id, 0), id) AS owner FROM users WHERE {where} LIMIT 1")
+    if not rows:
+        raise ValueError(f"no existe la cuenta {ref}")
+    owner = int(rows[0]["owner"])
+    team = sql("users", f"SELECT id FROM users WHERE id = {owner} OR owner_id = {owner} ORDER BY id LIMIT 200")
+    return owner, sorted({owner} | {int(r["id"]) for r in team})
+
+
+# ---------------------------------------------------------------- GitHub
+def gh(method, path, token="github-readonly", body=None):
+    tok = (SECRETS / token).read_text().strip()
+    req = urllib.request.Request(f"{GITHUB_API}{path}", method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+                                          "User-Agent": "fc-follow"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def comment(c, f, text, dry):
+    """Comment on the follow's issue (needs GITHUB_WRITE=true and the writer token). Returns a note for the team."""
+    if not f.get("issue"):
+        return ""
+    if dry or not on(c, "GITHUB_WRITE") or not (SECRETS / "github-writer").exists():
+        return f"(comentario en #{f['issue']} no enviado: GITHUB_WRITE apagado o sin token)" if not dry else ""
+    repo = c.get("FC_REPO", "Funnelchat20/funnelchat")
+    try:
+        r = gh("POST", f"/repos/{repo}/issues/{f['issue']}/comments", "github-writer",
+               {"body": text + "\n\n<!-- fc-follow -->"})
+        return f"Comentario: {r.get('html_url', '')}"
+    except Exception as e:  # noqa: BLE001
+        return f"(no se pudo comentar en #{f['issue']}: {e})"
+
+
+def scan_comments(c, follows, meta, dry, out):
+    """Starts follows from `/vigilar <user_id> [Nd]` comments written by team members."""
+    repo = c.get("FC_REPO", "Funnelchat20/funnelchat")
+    since = meta.get("scan_since") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 86400))
+    q = urllib.parse.urlencode({"since": since, "sort": "created", "direction": "asc", "per_page": 100})
+    try:
+        comments = gh("GET", f"/repos/{repo}/issues/comments?{q}")
+    except Exception as e:  # noqa: BLE001
+        out.append(f"⚠️ No pude leer los comentarios de GitHub: {e}")
+        return
+    done = set(meta.get("comments", []))
+    for cm in comments:
+        if cm["id"] in done or cm.get("author_association") not in TRUSTED:
+            continue
+        done.add(cm["id"])
+        for m in VIGILAR.finditer(cm.get("body") or ""):
+            issue = int(cm["issue_url"].rsplit("/", 1)[1])
+            days = int(m.group(2) or c.get("FOLLOW_DAYS", 2))
+            try:
+                msg, f = add(c, follows, m.group(1), issue, days, by=cm["user"]["login"])
+            except Exception as e:  # noqa: BLE001
+                out.append(f"⚠️ `/vigilar {m.group(1)}` en #{issue}: {e}")
+                continue
+            out.append(msg)
+            note = comment(c, f, f"👀 Voy a vigilar la cuenta **{f['owner']}** durante {days} día(s) "
+                                 f"{'desde que se cierre este issue (el arreglo en producción)' if not f.get('start') else 'desde ahora'}. "
+                                 "Si el problema vuelve, aviso aquí.", dry)
+            if note:
+                out.append(note)
+    meta["comments"] = sorted(done)[-500:]
+    if comments:
+        meta["scan_since"] = comments[-1]["created_at"]
+
+
+# ---------------------------------------------------------------- follow lifecycle
+def add(c, follows, ref, issue=None, days=None, by="cli"):
+    owner, uids = account(str(ref))
+    days = int(days or c.get("FOLLOW_DAYS", 2))
+    key = f"{owner}:{issue or 0}"
+    if key in follows:
+        return f"La cuenta {owner} ya está en vigilancia{f' por #{issue}' if issue else ''}.", follows[key]
+    f = {"owner": owner, "uids": uids, "issue": issue, "days": days, "by": by, "added": int(time.time()),
+         "start": None, "end": None, "baseline": [], "alerted": {}, "reviews": [], "relapse_commented": False}
+    follows[key] = f
+    if not issue:
+        begin(f, time.time())
+    when = "desde ahora" if f["start"] else f"cuando se cierre #{issue}"
+    return (f"👀 *Vigilante*: cuenta {owner} ({len(uids)} usuario(s) con sus agentes) en vigilancia {days} día(s) "
+            f"{when}{f' — pedido por {by}' if by != 'cli' else ''}."), f
+
+
+def begin(f, start):
+    f["start"], f["end"] = int(start), int(start + f["days"] * 86400)
+    # Problems that were ALREADY there (a number disconnected for months, an old stuck send) are not news.
+    res = run_checks(f["uids"], start - 7 * 86400, time.time())
+    f["baseline"] = sorted(r["_key"] for x in res.values() if x.get("state") for r in x.get("rows", []))
+
+
+def issue_state(c, n):
+    repo = c.get("FC_REPO", "Funnelchat20/funnelchat")
+    it = gh("GET", f"/repos/{repo}/issues/{n}")
+    return it.get("state"), it.get("state_reason"), it.get("closed_at"), it.get("title", ""), it.get("body") or ""
+
+
+def finish(c, follows, key, dry, out):
+    f = follows.pop(key)
+    last = f["reviews"][-1] if f["reviews"] else {}
+    # With an AI review, IT says whether the reported problem is back (the raw signals may be unrelated to the report,
+    # e.g. Meta 131049 on a broadcast); without one, any new signal counts.
+    bad = last.get("estado") == "sigue_fallando" if last else bool(f["alerted"])
+    head = f"cuenta {f['owner']}" + (f" (#{f['issue']})" if f.get("issue") else "")
+    if bad:
+        lines = [f"⚠️ Terminaron los {f['days']} día(s) de vigilancia de la cuenta **{f['owner']}** y el problema "
+                 "**no quedó resuelto del todo**:"]
+        if last.get("resumen"):
+            lines.append(last["resumen"])
+        lines += [f"- {v['title']}: {', '.join(v['ids'][:10])}" for v in f["alerted"].values()]
+        out.append(f"🔴 *Vigilante*: {head} — fin de la vigilancia CON problemas.\n" + "\n".join(lines[1:]))
+    else:
+        lines = [f"✅ Verificado en la cuenta afectada (**{f['owner']}**): {f['days']} día(s) sin que el problema volviera."]
+        if last.get("resumen"):
+            lines.append(last["resumen"])
+        if f["alerted"]:
+            lines.append("Otras señales en la cuenta, no relacionadas con el reporte: " +
+                         "; ".join(f"{v['title']} ({', '.join(v['ids'][:5])})" for v in f["alerted"].values()))
+        out.append(f"✅ *Vigilante*: {head} — {f['days']} día(s) sin recaídas. Vigilancia terminada.")
+    note = comment(c, f, "\n".join(lines), dry)
+    if note:
+        out.append(note)
+    if not dry:
+        with open(STATE / "follows-done.jsonl", "a") as fh:
+            fh.write(json.dumps({**f, "finished": int(time.time()), "ok": not bad}, ensure_ascii=False) + "\n")
+
+
+def watch(dry):
+    c = conf()
+    follows = load("follows.json", {})
+    meta = follows.pop("_meta", {})
+    out, now = [], time.time()
+    if (SECRETS / "github-readonly").exists():
+        scan_comments(c, follows, meta, dry, out)
+    for key in list(follows):
+        f = follows[key]
+        if not f["start"]:
+            try:
+                state, reason, closed_at, _, _ = issue_state(c, f["issue"])
+            except Exception as e:  # noqa: BLE001
+                out.append(f"⚠️ Vigilante: no pude leer #{f['issue']}: {e}")
+                continue
+            if state != "closed":
+                continue
+            if reason == "not_planned":
+                follows.pop(key)
+                out.append(f"Vigilante: #{f['issue']} se cerró sin arreglo; dejo de esperar por la cuenta {f['owner']}.")
+                continue
+            # From the fix (issue closed) or from when the follow was asked for, whichever is later: a follow asked
+            # for on an issue closed a week ago watches the coming days, not a window that is already over.
+            begin(f, max(calendar.timegm(time.strptime(closed_at, "%Y-%m-%dT%H:%M:%SZ")), f["added"]))
+            out.append(f"👀 *Vigilante*: #{f['issue']} cerrado — vigilo la cuenta {f['owner']} hasta el "
+                       f"{bogota(f['end'])} (Colombia).")
+        res = run_checks(f["uids"], f["start"], min(now, f["end"]))
+        news = []
+        for cid, x in res.items():
+            if x.get("error"):
+                continue
+            fresh = [r for r in x["rows"] if r["_key"] not in f["baseline"]
+                     and r["_key"] not in f["alerted"].get(cid, {}).get("keys", [])]
+            if not fresh:
+                continue
+            a = f["alerted"].setdefault(cid, {"title": x["title"], "keys": [], "ids": []})
+            for r in fresh:
+                a["keys"].append(r["_key"])
+                a["ids"].append(r["_key"].split(":", 1)[1])
+            cols = [k for k in fresh[0] if k != "_key"]
+            news.append(f"   · *{x['title']}*: " + "; ".join(", ".join(f"{k}={r[k]}" for k in cols) for r in fresh[:5]))
+        errors = [f"{cid}: {x['error']}" for cid, x in res.items() if x.get("error")]
+        if news:
+            head = f"🔴 *Vigilante*: la cuenta {f['owner']}" + (f" (#{f['issue']})" if f.get("issue") else "")
+            out.append(f"{head} tiene problemas nuevos después del arreglo (la revisión con IA dirá si son los "
+                       "del reporte):\n" + "\n".join(news))
+            f["review_due"] = True          # the hourly review looks at it now; only IT comments on the issue
+        if errors and now - meta.get("errors_at", 0) >= 3600:
+            meta["errors_at"] = now
+            out.append("⚠️ Vigilante: algunos chequeos no corrieron\n" + "\n".join(f"   · {e}" for e in errors[:4]))
+        if now >= f["end"]:                             # last checks done above; wait for the final AI review
+            reviewed = any(r.get("final") for r in f["reviews"])
+            if reviewed or not on(c, "FOLLOW_AI") or now >= f["end"] + 3 * 3600:
+                finish(c, follows, key, dry, out)
+    if not dry:
+        save("follows.json", {**follows, "_meta": meta})
+    if out:
+        print("\n\n".join(out))
+    return 0
+
+
+# ---------------------------------------------------------------- AI review (company pool) + impersonation
+def scrub(x):
+    if isinstance(x, dict):
+        return {k: ("(quitado)" if PII_KEYS.search(k) else scrub(v)) for k, v in x.items()}
+    if isinstance(x, list):
+        return [scrub(v) for v in x[:30]]
+    if isinstance(x, str):
+        x = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "(correo quitado)", x)
+        return re.sub(r"\+?\d[\d\s-]{8,}\d", "(teléfono quitado)", x)
+    return x
+
+
+def as_account(c, owner):
+    """GETs on the account's own API through admin impersonation. Never anything but GET after the impersonate call."""
+    tok_file = SECRETS / "fc-admin-token"
+    if not on(c, "IMPERSONATE"):
+        return {"_nota": "impersonación apagada (IMPERSONATE=false)"}
+    if not tok_file.exists():
+        return {"_nota": "falta el token de admin: guárdalo con `fc-follow set-token`"}
+    bases = {"accounts": c.get("ACCOUNTS_API_URL", "https://accounts-api.funnelchat.app/api").rstrip("/"),
+             "conversations": c.get("CONVERSATIONS_API_URL",
+                                    "https://conversations-api.funnelchat.app/api/v1").rstrip("/")}
+
+    def call(method, url, bearer):
+        req = urllib.request.Request(url, method=method, headers={
+            "Authorization": f"Bearer {bearer}", "Accept": "application/json", "User-Agent": "fc-follow"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+
+    try:
+        token = call("POST", f"{bases['accounts']}/impersonate/{int(owner)}", tok_file.read_text().strip())["token"]
+    except urllib.error.HTTPError as e:
+        hint = " — token de admin vencido o inválido: guarda uno nuevo con `fc-follow set-token`" if e.code in (401, 403) else ""
+        return {"_nota": f"impersonate falló: HTTP {e.code}{hint}"}
+    except Exception as e:  # noqa: BLE001
+        return {"_nota": f"impersonate falló: {e}"}
+    res = {}
+    for spec in c.get("IMPERSONATE_GETS", DEFAULT_GETS).split(","):
+        app, _, path = spec.strip().partition(":")
+        if app not in bases or not re.fullmatch(r"[a-z0-9/_\-]+(\?[a-z0-9_=&\-]*)?", path) or ".." in path:
+            res[spec] = "(ruta no permitida)"
+            continue
+        try:
+            body = json.dumps(scrub(call("GET", f"{bases[app]}/{path}", token)), ensure_ascii=False)
+            res[spec] = body[:4000] + (" …(recortado)" if len(body) > 4000 else "")
+        except urllib.error.HTTPError as e:
+            res[spec] = f"HTTP {e.code}"
+        except Exception as e:  # noqa: BLE001
+            res[spec] = f"error: {e}"
+    return res
+
+
+def pool(desc, prompt, workdir):
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as fh:
+        fh.write(prompt)
+        path = fh.name
+    try:
+        p = subprocess.run([str(BIN / "fc-pool-task"), desc, path, str(workdir)],
+                           capture_output=True, text=True, timeout=1500)
+    finally:
+        os.unlink(path)
+    if p.returncode == 75:
+        return None
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[-300:] or "pool task failed")
+    return p.stdout
+
+
+def parse_json(text):
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    return json.loads(m.group(1) if m else text[text.find("{"): text.rfind("}") + 1])
+
+
+def summary(res):
+    return {cid: (x.get("error") and {"title": x["title"], "error": x["error"]})
+            or {"title": x["title"], "casos": len(x["rows"]),
+                "filas": [{k: v for k, v in r.items() if k != "_key"} for r in x["rows"][:8]]}
+            for cid, x in res.items()}
+
+
+def review(dry, force):
+    c = conf()
+    if not on(c, "FOLLOW_AI"):
+        return 0
+    follows = load("follows.json", {})
+    meta = follows.pop("_meta", {})
+    every = float(c.get("FOLLOW_REVIEW_HOURS", 24)) * 3600
+    out, now = [], time.time()
+    skill = (ROOT / "skills/vigilante.md").read_text()
+    for key, f in follows.items():
+        if not f.get("start"):
+            continue
+        final = now >= f["end"] - 3600
+        last = f["reviews"][-1]["at"] if f["reviews"] else f["start"]
+        due = (now - last >= every or (final and not any(r.get("final") for r in f["reviews"]))
+               or (f.get("review_due") and now - last >= 3 * 3600))
+        if not force and not due:
+            continue
+        title, body = "", ""
+        if f.get("issue"):
+            try:
+                _, _, _, title, body = issue_state(c, f["issue"])
+            except Exception as e:  # noqa: BLE001
+                body = f"(no se pudo leer el issue: {e})"
+        span = f["days"] * 86400
+        before = summary(run_checks(f["uids"], f["start"] - span, f["start"]))
+        after = summary(run_checks(f["uids"], f["start"], now))
+        api = as_account(c, f["owner"])
+        prompt = (f"{skill}\n\n## Reporte original\nIssue #{f.get('issue') or '-'}: {title}\n\n{scrub(body)[:3000]}\n\n"
+                  f"## Cuenta\nDueño {f['owner']}; usuarios de la cuenta (con sus agentes): {f['uids'][:50]}\n"
+                  f"Arreglo en producción desde {utc(f['start'])} UTC; vigilancia hasta {utc(f['end'])} UTC. "
+                  f"Ahora: {utc(now)} UTC. {'Es la revisión FINAL.' if final else ''}\n\n"
+                  f"## Base de datos — ANTES del arreglo ({f['days']} día(s))\n```json\n"
+                  f"{json.dumps(before, ensure_ascii=False, indent=1)}\n```\n"
+                  f"## Base de datos — DESPUÉS del arreglo\n```json\n{json.dumps(after, ensure_ascii=False, indent=1)}\n```\n"
+                  f"Problemas que ya existían al empezar (no cuentan como recaída): {f['baseline'][:30]}\n\n"
+                  f"## API de la cuenta (vista como el cliente, solo lectura)\n```json\n"
+                  f"{json.dumps(api, ensure_ascii=False, indent=1)}\n```\n")
+        workdir = CODE if CODE.exists() else STATE / "empty"
+        workdir.mkdir(parents=True, exist_ok=True)
+        try:
+            answer = pool(f"fc-follow revision cuenta {f['owner']}", prompt, workdir)
+        except Exception as e:  # noqa: BLE001
+            out.append(f"⚠️ Vigilante: la revisión de la cuenta {f['owner']} falló ({e})")
+            continue
+        if answer is None:
+            break                                       # no quota now: next hour
+        try:
+            d = parse_json(answer)
+        except ValueError:
+            out.append(f"⚠️ Vigilante: respuesta ilegible para la cuenta {f['owner']}:\n{answer[:600]}")
+            continue
+        d.update(at=int(now), final=final)
+        f["reviews"].append({k: d.get(k) for k in ("at", "final", "estado", "confianza", "resumen", "evidencia")})
+        f["review_due"] = False
+        icon = {"resuelto": "✅", "sigue_fallando": "🔴", "sin_actividad": "⚪"}.get(d.get("estado"), "🟡")
+        out.append(f"{icon} *Vigilante — revisión{' final' if final else ''}* cuenta {f['owner']}" +
+                   (f" (#{f['issue']})" if f.get("issue") else "") + ": "
+                   f"*{d.get('estado')}* (confianza {d.get('confianza')})\n{d.get('resumen', '')}\n" +
+                   "\n".join(f"   · {e}" for e in (d.get("evidencia") or [])[:6]) +
+                   (f"\n   ⚠️ Sin vista como el cliente: {api['_nota']}" if on(c, "IMPERSONATE") and "_nota" in api else ""))
+        if (d.get("estado") == "sigue_fallando" and d.get("confianza") in ("alta", "media")
+                and not f["relapse_commented"]):
+            note = comment(c, f, f"⚠️ El arreglo no parece haber resuelto el problema en la cuenta afectada "
+                                 f"(**{f['owner']}**):\n\n{d.get('comentario_issue') or d.get('resumen', '')}", dry)
+            f["relapse_commented"] = not dry and note.startswith("Comentario")
+            if note:
+                out.append(note)
+    if not dry:
+        save("follows.json", {**follows, "_meta": meta})
+    if out:
+        print("\n\n".join(out))
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+def opt(name, default=None):
+    a = sys.argv
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+
+
+def main():
+    args, skip = [], False
+    for i, a in enumerate(sys.argv[1:], 1):
+        if skip:
+            skip = False
+        elif a in ("--issue", "--dias"):
+            skip = True
+        elif not a.startswith("--"):
+            args.append(a)
+    cmd, dry = (args[0] if args else ""), "--dry-run" in sys.argv
+    if cmd == "watch":
+        return watch(dry)
+    if cmd == "review":
+        return review(dry, "--force" in sys.argv)
+    if cmd == "set-token":
+        import getpass
+        tok = getpass.getpass("Token del usuario admin (no se ve; Enter vacío = cancelar): ").strip()
+        if not tok:
+            print("Nada guardado.")
+            return 1
+        SECRETS.mkdir(parents=True, exist_ok=True)
+        path = SECRETS / "fc-admin-token"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(tok)
+        os.chmod(path, 0o600)
+        print(f"Guardado en {path} (solo tu usuario lo puede leer).")
+        return 0
+    if cmd == "list":
+        follows = load("follows.json", {})
+        follows.pop("_meta", None)
+        if not follows:
+            print("No hay cuentas en vigilancia.")
+        for f in follows.values():
+            status = (f"vigilando hasta {bogota(f['end'])}" if f["start"] else f"esperando que se cierre #{f['issue']}")
+            alerts = sum(len(v["keys"]) for v in f["alerted"].values())
+            print(f"cuenta {f['owner']}  issue #{f.get('issue') or '-'}  {status}  alertas={alerts}  "
+                  f"revisiones={len(f['reviews'])}")
+        return 0
+    if cmd in ("add", "remove") and len(args) == 2:
+        c = conf()
+        follows = load("follows.json", {})
+        meta = follows.pop("_meta", {})
+        if cmd == "add":
+            try:
+                msg, _ = add(c, follows, args[1], int(opt("--issue")) if opt("--issue") else None, opt("--dias"))
+            except Exception as e:  # noqa: BLE001
+                print(f"No se pudo: {e}")
+                return 1
+            print(msg)
+        else:
+            gone = [k for k in follows if k.split(":")[0] == args[1]]
+            for k in gone:
+                follows.pop(k)
+            print(f"Cuenta {args[1]}: {'ya no está en vigilancia' if gone else 'no estaba en vigilancia'}.")
+        save("follows.json", {**follows, "_meta": meta})
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
